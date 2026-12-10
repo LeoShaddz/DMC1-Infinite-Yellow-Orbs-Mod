@@ -1,4 +1,4 @@
-# Devil May Cry 1 - Infinite Yellow Orbs Mod
+# Devil May Cry 1 HD - Infinite Yellow Orbs Mod
 
 This mod makes you start with 999 Yellow Orbs, and when you die and use one, the count remains at 999. Basically a DMC 3 Gold mode for the game.
 
