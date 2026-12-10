@@ -2,6 +2,8 @@
 
 This mod makes you start with 999 Yellow Orbs, and when you die and use one, the count remains at 999. Basically a DMC 3 Gold mode for the game.
 
+![Screenshot](https://i.imgur.com/wCVWuM3.png)
+
 # Installation
 
 1. Extract the file "DMC1.Infinite.Yellow.Orbs.Mod.v1.0.zip"
