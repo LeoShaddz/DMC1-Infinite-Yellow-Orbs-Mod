@@ -1,0 +1,51 @@
+name: Build DMC1InfiniteYellowOrbs
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # DMC1 HD Collection e 64 bits: a DLL precisa ser x64
+      - name: Setup MSVC (x64)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Build dinput8.dll
+        shell: cmd
+        run: >
+          cl /nologo /O2 /MD /LD /W3 /D_CRT_SECURE_NO_WARNINGS DMC1InfiniteYellowOrbs.cpp
+          /Fe:dinput8.dll
+          /link /DLL user32.lib
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/DMC1InfiniteYellowOrbs | Out-Null
+          Copy-Item dinput8.dll dist/DMC1InfiniteYellowOrbs/
+          Copy-Item dinput8.ini dist/DMC1InfiniteYellowOrbs/
+          Compress-Archive -Path dist/DMC1InfiniteYellowOrbs/* -DestinationPath DMC1InfiniteYellowOrbs.zip -Force
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DMC1InfiniteYellowOrbs
+          path: dist/DMC1InfiniteYellowOrbs/*
+
+      - name: Create release (on tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: DMC1InfiniteYellowOrbs.zip
