@@ -1,6 +1,9 @@
 // DMC1 (HD Collection, Steam) - Yellow Orbs infinitas.
 // Proxy de dinput8.dll: carrega junto com o dmc1.exe (copie para a pasta do DMC1).
 // Mantem o contador de Yellow Orbs no maximo o tempo todo.
+// Chain: se existir dinput8_chain.dll na mesma pasta desta DLL, ela e carregada junto e recebe as chamadas de
+// DirectInput8Create (a dinput8.dll do sistema so e usada se a chain nao tiver a funcao). Util para usar outro mod
+// que tambem se chama dinput8.dll: renomeie o outro para dinput8_chain.dll.
 // Compile: MSVC x64, DLL (veja main.yml). Arquivo gerado: dinput8.dll (na pasta do jogo).
 #include <windows.h>
 #include <stdio.h>
@@ -11,21 +14,35 @@
 #pragma comment(lib, "user32.lib")
 #pragma comment(linker, "/EXPORT:DirectInput8Create=DirectInput8Create_fwd")
 
-// ---------------------------------------------------------------- proxy do dinput8
+// ---------------------------------------------------------------- proxy do dinput8 (com chain)
 typedef HRESULT (WINAPI* DI8Create_t)(HINSTANCE, DWORD, REFIID, LPVOID*, LPUNKNOWN);
-static HMODULE g_realDI = NULL;
+static HMODULE     g_chain    = NULL;   // <nome desta dll>_chain.dll (opcional)
+static HMODULE     g_realDI   = NULL;   // dinput8.dll do sistema
+static DI8Create_t g_fnChain  = NULL;
+static DI8Create_t g_fnReal   = NULL;
+static char        g_chainName[MAX_PATH] = "dinput8_chain.dll";
+static char        g_chainPath[MAX_PATH] = "";
+
+static void LoadSystemDI()
+{
+    if (g_realDI) return;
+    char path[MAX_PATH];
+    UINT n = GetSystemDirectoryA(path, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH - 16) return;
+    strcat_s(path, "\\dinput8.dll");
+    g_realDI = LoadLibraryA(path);
+    if (g_realDI) g_fnReal = (DI8Create_t)GetProcAddress(g_realDI, "DirectInput8Create");
+}
 
 extern "C" HRESULT WINAPI DirectInput8Create_fwd(HINSTANCE h, DWORD v, REFIID r, LPVOID* o, LPUNKNOWN u)
 {
-    if (!g_realDI)
+    // A chain tem prioridade; a dinput8.dll do sistema so e usada se a chain nao existir ou nao tiver a funcao.
+    DI8Create_t fn = g_fnChain;
+    if (!fn)
     {
-        char path[MAX_PATH];
-        GetSystemDirectoryA(path, MAX_PATH);
-        strcat_s(path, "\\dinput8.dll");
-        g_realDI = LoadLibraryA(path);
+        LoadSystemDI();
+        fn = g_fnReal;
     }
-    if (!g_realDI) return E_FAIL;
-    DI8Create_t fn = (DI8Create_t)GetProcAddress(g_realDI, "DirectInput8Create");
     return fn ? fn(h, v, r, o, u) : E_FAIL;
 }
 
@@ -95,6 +112,34 @@ static DWORD WINAPI WorkerDmc1(LPVOID)
     }
 }
 
+// Procura <nome desta dll>_chain.dll na mesma pasta e carrega (igual ao XINPUT9_1_0_chain.dll do mod do Onimusha).
+static void LoadChain(const char* self)
+{
+    strcpy_s(g_chainPath, self);
+    char* slash = strrchr(g_chainPath, '\\');
+    if (!slash) { g_chainPath[0] = 0; return; }
+    // nome desta dll sem extensao + "_chain.dll"
+    char stem[MAX_PATH];
+    strcpy_s(stem, slash + 1);
+    char* dot = strrchr(stem, '.'); if (dot) *dot = 0;
+    sprintf_s(g_chainName, "%s_chain.dll", stem);
+    strcpy_s(slash + 1, MAX_PATH - (size_t)(slash + 1 - g_chainPath), g_chainName);
+    if (GetFileAttributesA(g_chainPath) == INVALID_FILE_ATTRIBUTES)
+    {
+        Log("chain: %s nao encontrada (so a dinput8.dll do sistema sera usada)", g_chainName);
+        return;
+    }
+    g_chain = LoadLibraryA(g_chainPath);
+    if (!g_chain)
+    {
+        Log("chain: falha ao carregar %s (erro %lu)", g_chainPath, GetLastError());
+        return;
+    }
+    Log("%s carregado", g_chainName);
+    g_fnChain = (DI8Create_t)GetProcAddress(g_chain, "DirectInput8Create");
+    if (!g_fnChain) Log("chain: %s nao exporta DirectInput8Create; usando a do sistema", g_chainName);
+}
+
 BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID)
 {
     if (reason == DLL_PROCESS_ATTACH)
@@ -106,14 +151,14 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID)
         GetModuleFileNameA(h, self, MAX_PATH);
         const char* name = strrchr(exe, '\\');
         name = name ? name + 1 : exe;
-        if (_stricmp(name, "dmc1.exe") != 0) return TRUE;     // outro processo: nada a fazer (e nada a gravar)
+        bool isDmc1 = _stricmp(name, "dmc1.exe") == 0;
 
         char ini[MAX_PATH];
         strcpy_s(ini, self);
         char* dot = strrchr(ini, '.'); if (dot) strcpy_s(dot, 5, ".ini");
 
-        // Log DESLIGADO por padrao: so e gravado com Log = 1 no .ini
-        if (GetPrivateProfileIntA("Settings", "Log", 0, ini) != 0)
+        // Log DESLIGADO por padrao: so e gravado com Log = 1 no .ini (e so no dmc1.exe)
+        if (isDmc1 && GetPrivateProfileIntA("Settings", "Log", 0, ini) != 0)
         {
             char tmp[MAX_PATH];
             DWORD n = GetTempPathA(MAX_PATH, tmp);
@@ -128,11 +173,18 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID)
         Log("==== carregado ====");
         Log("processo: %s", exe);
         Log("mod: %s", self);
+
+        // A chain e carregada sempre (mesmo com Enabled = 0 ou em outro processo): esta DLL continua sendo um proxy.
+        LoadChain(self);
+
+        if (!isDmc1) return TRUE;     // outro processo: so encaminha o dinput8 (e nao grava nada)
+
         DWORD attr = GetFileAttributesA(ini);
         Log("ini: %s (%s)", ini, attr == INVALID_FILE_ATTRIBUTES ? "NAO encontrado, usando padroes" : "ok");
+        Log("encadeado: %s | dinput8 do sistema: carregado sob demanda", g_chain ? g_chainName : "(nenhum)");
         if (GetPrivateProfileIntA("Settings", "Enabled", 1, ini) == 0)
         {
-            Log("Enabled = 0: mod desligado.");
+            Log("Enabled = 0: mod desligado (o proxy/chain continua ativo).");
             return TRUE;
         }
         CreateThread(NULL, 0, WorkerDmc1, NULL, 0, NULL);
