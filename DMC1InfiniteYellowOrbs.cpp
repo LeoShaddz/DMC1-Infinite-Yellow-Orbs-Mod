@@ -1,6 +1,9 @@
 // DMC1 (HD Collection, Steam) - Yellow Orbs infinitas.
-// Proxy de dinput8.dll: carrega junto com o dmc1.exe (copie para a pasta do DMC1).
+// Proxy de dinput8.dll: carrega junto com o dmc1.exe e o dmc3.exe (copie para a pasta do jogo).
+// As Yellow Orbs infinitas sao so do DMC1; o turbo funciona nos dois.
 // Mantem o contador de Yellow Orbs no maximo o tempo todo.
+// Turbo (opcional, no DMC1 e no DMC3): segurando RB + X no controle, o X e entregue ao jogo como varios toques seguidos.
+// X sozinho continua normal.
 // Chain: se existir dinput8_chain.dll na mesma pasta desta DLL, ela e carregada junto e recebe as chamadas de
 // DirectInput8Create (a dinput8.dll do sistema so e usada se a chain nao tiver a funcao). Util para usar outro mod
 // que tambem se chama dinput8.dll: renomeie o outro para dinput8_chain.dll.
@@ -67,6 +70,106 @@ static const uint32_t DMC1_RVA_PICK  = 0x4EEF47;
 static const uint32_t DMC1_OFFSET    = 0x2460;
 static const uint16_t DMC1_MAX       = 999;
 
+// ---------------------------------------------------------------- Turbo do X (RB + X)
+// O dmc1.exe e o dmc3.exe leem o controle pela XINPUT9_1_0.dll. Trocamos, so na memoria, o ponteiro de XInputGetState na tabela de
+// importacao do exe: chamamos a funcao original e, com RB + X segurados, soltamos e apertamos o X em intervalos.
+// Estruturas declaradas aqui (mesmo layout do Xinput.h) para nao precisar linkar a xinput.
+struct PadState
+{
+    DWORD dwPacketNumber;
+    WORD  wButtons;
+    BYTE  bLeftTrigger, bRightTrigger;
+    SHORT sThumbLX, sThumbLY, sThumbRX, sThumbRY;
+};
+typedef DWORD (WINAPI* XIGetState_t)(DWORD, PadState*);
+static const WORD PAD_RB = 0x0200;
+static const WORD PAD_X  = 0x4000;
+
+static XIGetState_t g_fnGetState   = NULL;
+static double       g_turboHalfMs  = 500.0 / 15;   // tempo apertado (e tambem solto) em cada toque
+
+static double NowMs()
+{
+    LARGE_INTEGER f, c;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    return (double)c.QuadPart * 1000.0 / (double)f.QuadPart;
+}
+
+static DWORD WINAPI XInputGetState_turbo(DWORD user, PadState* st)
+{
+    DWORD r = g_fnGetState(user, st);
+    if (r != ERROR_SUCCESS || !st || user >= 4) return r;
+
+    static double   start[4]   = { 0 };      // quando RB + X comecou (0 = nao esta segurado)
+    static PadState last[4]    = { 0 };      // ultimo estado entregue ao jogo
+    static DWORD    packet[4]  = { 0 };
+    static bool     logged     = false;
+
+    if ((st->wButtons & (PAD_RB | PAD_X)) == (PAD_RB | PAD_X))
+    {
+        double now = NowMs();
+        if (start[user] == 0) start[user] = now;   // o primeiro toque sai na hora
+        if (((long long)((now - start[user]) / g_turboHalfMs)) & 1)
+            st->wButtons &= (WORD)~PAD_X;          // metade "solto" (o RB continua apertado)
+        if (!logged) { Log("turbo: RB + X detectado no controle %lu", user); logged = true; }
+    }
+    else
+        start[user] = 0;
+
+    // o numero do pacote precisa mudar sempre que o estado entregue mudar
+    if (memcmp((const char*)st + sizeof(DWORD), (const char*)&last[user] + sizeof(DWORD), 12) != 0) packet[user]++;
+    st->dwPacketNumber = packet[user];
+    last[user] = *st;
+    return r;
+}
+
+// Procura XInputGetState (por nome ou ordinal) nas importacoes de xinput*.dll do exe e troca o ponteiro.
+// Pode ser chamada de novo: se ja estiver trocado, nao faz nada. Retorna true se o turbo esta instalado.
+static bool InstallTurboHook()
+{
+    uint8_t* base = (uint8_t*)GetModuleHandleA(NULL);   // o exe do jogo
+    IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
+    DWORD rva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
+    if (!rva) return false;
+
+    bool installed = false;
+    for (IMAGE_IMPORT_DESCRIPTOR* d = (IMAGE_IMPORT_DESCRIPTOR*)(base + rva); d->Name; d++)
+    {
+        const char* dll = (const char*)(base + d->Name);
+        if (_strnicmp(dll, "xinput", 6) != 0) continue;
+        HMODULE mod = GetModuleHandleA(dll);
+        FARPROC real = mod ? GetProcAddress(mod, "XInputGetState") : NULL;
+
+        IMAGE_THUNK_DATA* iat = (IMAGE_THUNK_DATA*)(base + d->FirstThunk);
+        IMAGE_THUNK_DATA* names = d->OriginalFirstThunk ? (IMAGE_THUNK_DATA*)(base + d->OriginalFirstThunk) : NULL;
+        for (int i = 0; iat[i].u1.Function; i++)
+        {
+            void** slot = (void**)&iat[i].u1.Function;
+            if (*slot == (void*)XInputGetState_turbo) { installed = true; continue; }
+            bool match = real && *slot == (void*)real;
+            if (!match && names && !IMAGE_SNAP_BY_ORDINAL(names[i].u1.Ordinal))
+            {
+                IMAGE_IMPORT_BY_NAME* n = (IMAGE_IMPORT_BY_NAME*)(base + names[i].u1.AddressOfData);
+                match = strcmp((const char*)n->Name, "XInputGetState") == 0;
+            }
+            if (!match) continue;
+
+            DWORD old;
+            if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old)) continue;
+            g_fnGetState = (XIGetState_t)*slot;    // pode ser a dll do sistema ou outro mod: os dois continuam valendo
+            *slot = (void*)XInputGetState_turbo;
+            VirtualProtect(slot, sizeof(void*), old, &old);
+            Log("turbo: instalado (%s)", dll);
+            installed = true;
+        }
+    }
+    return installed;
+}
+
+static bool g_orbs  = true;
+static bool g_turbo = false;
+
 static DWORD WINAPI WorkerDmc1(LPVOID)
 {
     uint8_t* base = (uint8_t*)GetModuleHandleA(NULL);
@@ -95,11 +198,14 @@ static DWORD WINAPI WorkerDmc1(LPVOID)
     if (loggedWait) Log("Codigo descriptografado e conferido.");
     uint8_t** gGame = (uint8_t**)(base + DMC1_RVA_PTR);
     Log("DMC1 ok. ponteiro do jogo em %p", gGame);
+    if (g_turbo && !InstallTurboHook())
+        Log("turbo: XInputGetState nao encontrado nas importacoes; vou continuar tentando");
     bool logged = false;
+    ULONGLONG nextCheck = 0;
     for (;;)
     {
         uint8_t* p = *gGame;
-        if (p)
+        if (g_orbs && p)
         {
             volatile uint16_t* cnt = (volatile uint16_t*)(p + DMC1_OFFSET);
             if (*cnt != DMC1_MAX)
@@ -108,7 +214,28 @@ static DWORD WINAPI WorkerDmc1(LPVOID)
                 if (!logged) { Log("Yellow Orbs definidas para %d", (int)DMC1_MAX); logged = true; }
             }
         }
-        Sleep(1);
+        // reconfere o turbo de vez em quando, caso a tabela de importacao tenha sido reescrita
+        if (g_turbo && GetTickCount64() >= nextCheck)
+        {
+            InstallTurboHook();
+            nextCheck = GetTickCount64() + 1000;
+        }
+        Sleep(g_orbs ? 1 : 200);
+    }
+}
+
+// DMC3: so o turbo. A tabela de importacao nao e criptografada pelo DRM, entao nao precisa esperar o codigo.
+static DWORD WINAPI WorkerDmc3(LPVOID)
+{
+    bool warned = false;
+    for (;;)
+    {
+        if (!InstallTurboHook() && !warned)
+        {
+            Log("turbo: XInputGetState nao encontrado nas importacoes; vou continuar tentando");
+            warned = true;
+        }
+        Sleep(1000);   // reconfere caso a tabela de importacao tenha sido reescrita
     }
 }
 
@@ -152,13 +279,14 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID)
         const char* name = strrchr(exe, '\\');
         name = name ? name + 1 : exe;
         bool isDmc1 = _stricmp(name, "dmc1.exe") == 0;
+        bool isDmc3 = _stricmp(name, "dmc3.exe") == 0;
 
         char ini[MAX_PATH];
         strcpy_s(ini, self);
         char* dot = strrchr(ini, '.'); if (dot) strcpy_s(dot, 5, ".ini");
 
-        // Log DESLIGADO por padrao: so e gravado com Log = 1 no .ini (e so no dmc1.exe)
-        if (isDmc1 && GetPrivateProfileIntA("Settings", "Log", 0, ini) != 0)
+        // Log DESLIGADO por padrao: so e gravado com Log = 1 no .ini (e so no dmc1.exe e no dmc3.exe)
+        if ((isDmc1 || isDmc3) && GetPrivateProfileIntA("Settings", "Log", 0, ini) != 0)
         {
             char tmp[MAX_PATH];
             DWORD n = GetTempPathA(MAX_PATH, tmp);
@@ -177,17 +305,24 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID)
         // A chain e carregada sempre (mesmo com Enabled = 0 ou em outro processo): esta DLL continua sendo um proxy.
         LoadChain(self);
 
-        if (!isDmc1) return TRUE;     // outro processo: so encaminha o dinput8 (e nao grava nada)
+        if (!isDmc1 && !isDmc3) return TRUE;     // outro processo: so encaminha o dinput8 (e nao grava nada)
 
         DWORD attr = GetFileAttributesA(ini);
         Log("ini: %s (%s)", ini, attr == INVALID_FILE_ATTRIBUTES ? "NAO encontrado, usando padroes" : "ok");
         Log("encadeado: %s | dinput8 do sistema: carregado sob demanda", g_chain ? g_chainName : "(nenhum)");
-        if (GetPrivateProfileIntA("Settings", "Enabled", 1, ini) == 0)
+        g_orbs  = isDmc1 && GetPrivateProfileIntA("Settings", "Enabled", 1, ini) != 0;
+        g_turbo = GetPrivateProfileIntA("Settings", "TurboX", 0, ini) != 0;
+        int rate = (int)GetPrivateProfileIntA("Settings", "TurboRate", 15, ini);
+        if (rate < 1) rate = 1;
+        if (rate > 20) rate = 20;                  // acima disso o jogo (60 fps) comeca a perder toques
+        g_turboHalfMs = 500.0 / rate;
+        Log("orbs infinitas: %s | turbo RB + X: %s (%d toques/s)", g_orbs ? "sim" : "nao", g_turbo ? "sim" : "nao", rate);
+        if (!g_orbs && !g_turbo)
         {
-            Log("Enabled = 0: mod desligado (o proxy/chain continua ativo).");
+            Log("Tudo desligado no .ini (o proxy/chain continua ativo).");
             return TRUE;
         }
-        CreateThread(NULL, 0, WorkerDmc1, NULL, 0, NULL);
+        CreateThread(NULL, 0, isDmc1 ? WorkerDmc1 : WorkerDmc3, NULL, 0, NULL);
     }
     return TRUE;
 }
